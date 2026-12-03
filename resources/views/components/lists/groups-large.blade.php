@@ -166,7 +166,7 @@
         </td>
         @endif
         <td class="{{ $className }}">
-            {{ $transaction['date']->isoFormat($monthAndDayFormat) }}
+            {{ $transaction['date']->isoFormat($monthAndDayFormat) }}@if('00:00:00' !== $transaction['date']->format('H:i:s'))<span class="text-nowrap">, {{ $transaction['date']->format('H:i') }}</span>@endif
         </td>
         <td class="{{ $className }}">
             @if('Cash account' === $transaction['source_account_type'])
