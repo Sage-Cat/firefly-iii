@@ -124,6 +124,11 @@ With `FIREFLY_TEST_APP_ROOT` set, only Composer dependencies and application
 bootstrap come from that installation; checked source and views stay in this
 repository.
 
+`transaction_time.php` renders the date cell of the large transaction list
+with synthetic dates. Rows show the local booking time next to the date;
+entries stored at exactly midnight keep the date only, and day grouping
+still uses the date alone.
+
 `conditional_tags_update.php` verifies additive tags, concurrent tag/category
 changes, owner scope, preserved financial fields and the native controller's
 guard ordering. `internal_card_delete.php` exercises conditional retirement of
