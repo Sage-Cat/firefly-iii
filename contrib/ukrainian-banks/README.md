@@ -137,8 +137,15 @@ Refresh coverage reaches the oldest live authorization even after an
 interrupted import. Updates and releases use `If-Match-Bank-Authorization`
 against a fresh, locked journal snapshot. Private source backups and an
 archived note retain release evidence and assignment metadata. Without this
-option, pending authorizations wait for settlement. Pending incoming payments
-and own transfers require separate confirmation.
+option, pending authorizations wait for settlement.
+
+With this option, pending incoming payments, own transfers and exchanges no
+longer stop the import. They stay out of the ledger until the bank settles
+them; reconciliation subtracts them from the bank balance and
+`last-success.json` reports `awaiting_settlement`. A transaction already posted
+by another connector counts only on an exact match, and a managed authorization
+never does. The statement snapshot keeps evidence of vanished holds, so a later
+row's stale balance is explained only by their exact amounts.
 
 ## Refunds and cashback
 
