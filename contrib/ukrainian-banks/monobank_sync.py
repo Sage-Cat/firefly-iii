@@ -240,8 +240,6 @@ def bank_records(config, snapshot, *, check_closing=True):
                 raise Deferred("Bank authorization status must be a boolean")
             if item.get("hold") and not config.get("pending_authorizations"):
                 raise Deferred("Pending bank authorization; wait for settlement before reconciliation")
-            if item.get("hold") and item["amount"] > 0:
-                raise Deferred("Incoming pending authorization needs separate confirmation")
             if minor(item["amount"]) == ZERO:
                 continue
             records.append({"binding": b, "item": item,
@@ -251,7 +249,7 @@ def bank_records(config, snapshot, *, check_closing=True):
     return targets, sorted(records, key=lambda r: (r["item"]["time"], r["key"]))
 
 
-def make_operations(config, records, assets, groups=None):
+def make_operations(config, records, assets, groups=None, deferred=None):
     from bank_review import apply_review, matching_journal, review_of, note_object
     groups = groups or []
     cancellations = {}
@@ -427,6 +425,18 @@ def make_operations(config, records, assets, groups=None):
             notes = note_object(transaction["notes"])
             notes["bank_review"]["suggested_account_id"] = suggested_peer
             transaction["notes"] = json.dumps(notes, ensure_ascii=False)
+        legs = [r for r in records if r["key"] in aliases]
+        if (config.get("pending_authorizations") and any(r["item"].get("hold") for r in legs)
+                and (len(legs) != 1 or transaction["type"] != "withdrawal" or value >= 0)):
+            # Only an external expense has a managed pending protocol. Incoming
+            # money and own transfers stay outside the ledger until settlement.
+            if deferred is None:
+                raise Deferred("Pending own transfers and incoming authorizations need separate confirmation")
+            deferred.append({"key": record["key"], "aliases": aliases, "transaction": transaction, "legs": [
+                {"account_id": r["binding"]["firefly_id"], "amount": amount(minor(r["item"]["amount"])),
+                 "time": r["item"]["time"]} for r in legs]})
+            consumed.update(aliases)
+            continue
         if config.get("pending_authorizations"):
             from monobank_authorizations import annotate
             transaction = annotate(transaction, item, own, b["currency_code"],
@@ -449,7 +459,7 @@ def effects(transaction, assets):
     return result
 
 
-def find_existing(operation, groups, references):
+def find_existing(operation, groups, references, taken=()):
     from bank_review import journal_keys
     matches = []
     for group in groups:
@@ -463,7 +473,7 @@ def find_existing(operation, groups, references):
         desired = operation["transaction"]
         for group in groups:
             journals = group["attributes"]["transactions"]
-            if len(journals) != 1:
+            if len(journals) != 1 or group["id"] in taken:
                 continue
             j = journals[0]
             if (j["type"] == "transfer" and all(str(j.get(k)) == str(desired.get(k))
@@ -490,7 +500,8 @@ def plan_sync(config, snapshot, account_rows, groups, baseline=None, references=
         if not a or a["currency_code"] != b["currency_code"]:
             raise Deferred("Firefly account mapping or currency is invalid")
     from bank_review import is_suspense, review_update, review_patch, review_notes_update
-    operations = make_operations(config, records, assets, groups)
+    deferred = []
+    operations = make_operations(config, records, assets, groups, deferred)
     authorization_voids = []
     if config.get("pending_authorizations"):
         from monobank_authorizations import cancellation_pairs, missing, preserve_replacements
@@ -546,6 +557,21 @@ def plan_sync(config, snapshot, account_rows, groups, baseline=None, references=
             operation["action"] = "update" if changed else "reuse"
         else:
             operation["action"] = "create"
+    # The ledger omits unsettled bank legs, except a movement another writer already posted.
+    ledger_targets, awaiting = dict(targets), []
+    for entry in deferred:
+        existing = find_existing(entry, groups, references, used_groups)
+        if existing and existing["id"] in used_groups:
+            raise Deferred("Two bank events would reuse the same Firefly transaction")
+        for leg in entry["legs"]:
+            ledger_targets[leg["account_id"]] -= money(leg["amount"])
+        if existing:
+            used_groups.add(existing["id"])
+            for account, value in effects(existing["attributes"]["transactions"][0], assets).items():
+                if account in ledger_targets:
+                    ledger_targets[account] += value
+        awaiting.append({"key": entry["key"], "aliases": entry["aliases"], "legs": entry["legs"],
+                         "existing_id": existing["id"] if existing else None})
     first = baseline is None
     if first:
         baseline = {"start_date": config["start_date"], "accounts": {}}
@@ -575,7 +601,7 @@ def plan_sync(config, snapshot, account_rows, groups, baseline=None, references=
         raise Deferred("An established opening balance was changed manually; review before synchronization")
     predicted = {account: money(a["current_balance"]) + delta.get(account, ZERO)
                  for account, a in assets.items()}
-    for account, target in targets.items():
+    for account, target in ledger_targets.items():
         if predicted[account] != target:
             raise Deferred("Bank and predicted ledger balances differ; no balancing transaction was invented")
     if authorization_voids:
@@ -588,9 +614,9 @@ def plan_sync(config, snapshot, account_rows, groups, baseline=None, references=
             for r in releases.values()]
     # Established baselines are immutable: later unexplained drift must be investigated.
     return {"baseline": baseline, "first": first, "openings": openings,
-            "operations": operations, "targets": {k: amount(v) for k, v in targets.items()},
+            "operations": operations, "targets": {k: amount(v) for k, v in ledger_targets.items()},
             "preserved_peers": {k: amount(predicted[k]) for k in delta if k not in targets},
-            "authorization_voids": authorization_voids,
+            "authorization_voids": authorization_voids, "awaiting_settlement": awaiting,
             "source_at": snapshot["client_info"].get("as_of", snapshot["client_info"]["request_started_at"])}
 
 
@@ -786,7 +812,10 @@ def run(command, cached=False, state_dir=STATE, from_date=None):
                    for a in ("create", "update", "reuse")}
         if plan["authorization_voids"]:
             actions["void"] = len(plan["authorization_voids"])
-        return {"accounts": len(plan["targets"]), "openings": len(plan["openings"]), "actions": actions}
+        summary = {"accounts": len(plan["targets"]), "openings": len(plan["openings"]), "actions": actions}
+        if plan["awaiting_settlement"]:
+            summary["awaiting_settlement"] = len(plan["awaiting_settlement"])
+        return summary
     backup_dir = state_dir / "backups"
     backup_dir.mkdir(mode=0o700, exist_ok=True)
     save_json(backup_dir / f"before-{time.time_ns()}.json", {
@@ -808,6 +837,8 @@ def run(command, cached=False, state_dir=STATE, from_date=None):
     counts = apply_plan(firefly, plan, state_dir, config)
     result = {"finished_at": datetime.now(KYIV).isoformat(), "source_at": plan["source_at"],
               "accounts_verified": len(plan["targets"]), "counts": counts}
+    if plan["awaiting_settlement"]:
+        result["awaiting_settlement"] = len(plan["awaiting_settlement"])
     if config.get("auto_refunds"):
         from bank_refunds import synchronize
         result["refunds"] = synchronize(firefly, state_dir.parent / "refunds")
