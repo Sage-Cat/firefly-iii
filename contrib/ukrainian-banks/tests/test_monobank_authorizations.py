@@ -289,16 +289,60 @@ class AuthorizationTests(unittest.TestCase):
         self.assertFalse(self.plan()['awaiting_settlement'])
         self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':3})
 
+    def collect(self,items,balance,now='2026-11-09'):
+        sync.save_json(self.state/'snapshot.json',self.snapshot)
+        info={'accounts':[{'id':'bank-a','currencyCode':980,'creditLimit':0,'balance':balance}]}
+        class Bank:
+            def client_info(bank):return copy.deepcopy(info)
+            def statement(bank,account,start,end):return [copy.deepcopy(i) for i in items if start<=i['time']<=end]
+        with patch.object(sync.time,'time',return_value=timestamp(now)):
+            self.snapshot=sync.collect(Bank(),self.config,self.state)
+
     def test_released_incoming_hold_needs_no_ledger_change(self):
         row=self.incoming_hold();self.apply()
-        self.items.remove(row);self.items[-1]['balance']=9500;self.balance(9500)
+        # The later row keeps its historical balance with the released hold.
+        self.collect([i for i in self.items if i is not row],9500)
         self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
         self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'95.00')
+        fresh=record('fresh',-100,'2026-11-09T12:00:00',balance=9400,counterName='Shop')
+        self.collect(self.items+[fresh],9400,now='2026-11-10')
+        self.assertFalse(self.snapshot['statements'][sync.statement_file('bank-a')]['released_holds'])
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':2})
+
+    def test_hold_released_around_a_later_row_is_explained(self):
+        row=self.incoming_hold();self.apply()
+        late=record('late',-200,'2026-11-08T12:00:00',balance=10300,counterName='Shop')
+        self.collect([i for i in self.items if i is not row]+[late],9300)
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':2})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'93.00')
+
+    def test_released_hold_explains_only_its_exact_amount(self):
+        row=self.incoming_hold();self.apply()
+        self.collect([i for i in self.items if i is not row],9499)
+        with self.assertRaisesRegex(sync.Deferred,'closing balance'):
+            self.plan()
 
     def test_incoming_hold_keeps_unexplained_differences_blocking(self):
         self.incoming_hold();self.balance(10501)
         with self.assertRaisesRegex(sync.Deferred,'closing balance'):
             self.plan()
+
+    def test_managed_pending_cannot_turn_into_an_incoming_hold(self):
+        self.pending();self.hold.update(amount=1000,balance=11000);self.balance(11000)
+        with self.assertRaisesRegex(sync.Deferred,'contradicts'):
+            self.plan()
+
+    def test_posted_movement_returning_as_a_different_hold_blocks(self):
+        row=self.incoming_hold();row['hold']=False;self.apply()
+        row.update(hold=True,amount=800,balance=10800);self.items[-1]['balance']=10300;self.balance(10300)
+        with self.assertRaisesRegex(sync.Deferred,'contradicts'):
+            self.plan()
+
+    def test_posted_movement_returning_as_the_same_hold_stays_posted(self):
+        row=self.incoming_hold();row['hold']=False;self.apply()
+        row['hold']=True
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'105.00')
 
     def test_incoming_hold_does_not_settle_its_pending_original(self):
         j=self.pending()
