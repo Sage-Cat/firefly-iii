@@ -338,6 +338,22 @@ class AuthorizationTests(unittest.TestCase):
         with self.assertRaisesRegex(sync.Deferred,'contradicts'):
             self.plan()
 
+    def test_two_incoming_holds_wait_together(self):
+        self.incoming_hold()
+        second=record('income-hold-2',300,'2026-11-07T12:00:00',balance=10800,hold=True,
+                      description='Скасування. Shop',counterName='Shop')
+        self.items.append(second);self.balance(10800)
+        planned=self.plan()
+        self.assertEqual(planned['targets'],{'1':'95.00'})
+        self.assertEqual(len(planned['awaiting_settlement']),2)
+
+    def test_incoming_hold_settling_under_a_new_id_is_imported_once(self):
+        row=self.incoming_hold();self.apply()
+        settled=dict(row,id='settled-refund',hold=False)
+        self.collect([i for i in self.items if i is not row]+[settled],10500)
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':2})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'105.00')
+
     def test_posted_movement_returning_as_the_same_hold_stays_posted(self):
         row=self.incoming_hold();row['hold']=False;self.apply()
         row['hold']=True
@@ -462,6 +478,30 @@ class DeferredHoldTests(unittest.TestCase):
         self.assertEqual(planned['awaiting_settlement'][0]['existing_id'],self.ledger.groups[-1]['id'])
         self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':1})
         self.assertEqual((self.balance('1'),self.balance('3')),('110.00','490.00'))
+
+    def test_posted_transfer_is_not_counted_for_a_second_pending_leg(self):
+        self.ledger.request('POST','/transactions',{'transactions':[{
+            'type':'transfer','date':'2026-11-07T10:00:00+02:00','currency_id':'4','amount':'10.00',
+            'source_id':'3','destination_id':'1','description':'Own card','external_id':'other-connector:1'}]})
+        iban='UA000000000000000000000000003'
+        self.items('bank-a').extend([record('in',1000,'2026-11-07T10:00:00',balance=11000,counterIban=iban),
+                                     record('in-2',1000,'2026-11-07T10:30:00',balance=12000,hold=True,counterIban=iban)])
+        self.balances(12000,0)
+        planned=self.plan()
+        self.assertEqual(planned['awaiting_settlement'][0]['existing_id'],None)
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
+        self.assertEqual(self.balance('1'),'110.00')
+
+    def test_first_import_starts_without_a_deferred_hold(self):
+        state=self.state/'first';state.mkdir()
+        ledger=AuthorizationLedger([asset('1','UAH','100.00'),asset('2','UAH','0'),asset('3','UAH','500.00')])
+        self.items('bank-a').append(record('in',1000,'2026-11-07T10:00:00',balance=11000,hold=True,
+                                           description='Скасування. Shop',counterName='Shop'))
+        self.balances(11000,0)
+        planned=sync.plan_sync(self.config,self.snapshot,ledger.accounts,ledger.groups,None)
+        self.assertEqual(planned['baseline']['accounts']['1'],'0.00')
+        self.assertEqual(sync.apply_plan(ledger,planned,state,self.config),{'create':1,'update':0,'reuse':0})
+        self.assertEqual(ledger.accounts[0]['attributes']['current_balance'],'100.00')
 
 
 if __name__=='__main__':unittest.main()
