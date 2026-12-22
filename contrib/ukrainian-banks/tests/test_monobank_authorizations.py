@@ -263,11 +263,55 @@ class AuthorizationTests(unittest.TestCase):
         with self.assertRaisesRegex(sync.Deferred,'closing balance'):
             self.plan()
 
+    def incoming_hold(self):
+        row=record('income-hold',1000,'2026-11-07T10:00:00',balance=11000,hold=True,
+                   description='Скасування. Glovo',counterName='Glovo')
+        later=record('later',-500,'2026-11-07T11:00:00',balance=10500,counterName='Shop')
+        self.items.extend([row,later]);self.balance(10500)
+        return row
+
     def test_positive_pending_is_not_premature_income(self):
-        row=dict(self.hold,id='income-hold',amount=1000,balance=11000)
-        self.items.append(row);self.balance(11000)
-        with self.assertRaisesRegex(sync.Deferred,'Incoming pending'):
+        self.incoming_hold()
+        planned=self.plan()
+        self.assertEqual(planned['targets'],{'1':'95.00'})
+        self.assertEqual([leg['amount'] for leg in planned['awaiting_settlement'][0]['legs']],['10.00'])
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':1})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'95.00')
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
+        self.assertFalse(self.plan()['openings'])
+
+    def test_incoming_hold_is_imported_once_after_settlement(self):
+        row=self.incoming_hold();self.apply()
+        row['hold']=False
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':2})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'105.00')
+        self.assertEqual(self.ledger.groups[-1]['attributes']['transactions'][0]['type'],'deposit')
+        self.assertFalse(self.plan()['awaiting_settlement'])
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':3})
+
+    def test_released_incoming_hold_needs_no_ledger_change(self):
+        row=self.incoming_hold();self.apply()
+        self.items.remove(row);self.items[-1]['balance']=9500;self.balance(9500)
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'95.00')
+
+    def test_incoming_hold_keeps_unexplained_differences_blocking(self):
+        self.incoming_hold();self.balance(10501)
+        with self.assertRaisesRegex(sync.Deferred,'closing balance'):
             self.plan()
+
+    def test_incoming_hold_does_not_settle_its_pending_original(self):
+        j=self.pending()
+        self.items.append(dict(self.cancellation(),hold=True));self.balance(10000)
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':2})
+        self.assertTrue(managed_pending(j))
+        self.assertEqual(self.ledger.accounts[0]['attributes']['current_balance'],'90.00')
+
+    def test_plan_reports_holds_awaiting_settlement(self):
+        self.incoming_hold();sync.save_json(self.state/'snapshot.json',self.snapshot)
+        with patch.object(sync,'FireflyClient',return_value=self.ledger):
+            result=sync.run('plan',cached=True,state_dir=self.state)
+        self.assertEqual(result['awaiting_settlement'],1)
 
     def test_confirmed_merchant_rule_can_classify_a_managed_pending_payment(self):
         from bank_classification import plan
@@ -309,6 +353,71 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(bank.beginning,self.hold['time'])
         self.assertEqual(result['actions']['void'],1)
         self.assertEqual(len(self.ledger.groups),2)
+
+
+class DeferredHoldTests(unittest.TestCase):
+    """Holds without a managed protocol wait outside the ledger instead of stopping the import."""
+
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.state=Path(self.temp.name)
+        self.config={'start_date':'2026-11-01','pending_authorizations':True,'self_names':['My Name'],
+                     'approved_transfers':{},'own_ibans':{'UA000000000000000000000000003':'3'},
+                     'bindings':[{'bank_id':'bank-a','firefly_id':'1','currency_code':'UAH'},
+                                 {'bank_id':'bank-b','firefly_id':'2','currency_code':'UAH'}]}
+        initial=record('initial',10000,'2026-11-07T09:00:00',balance=10000,counterName='Customer')
+        self.snapshot={'client_info':{'request_started_at':timestamp('2026-11-08'),'data':{'accounts':[
+            {'id':'bank-a','currencyCode':980,'creditLimit':0,'balance':10000},
+            {'id':'bank-b','currencyCode':980,'creditLimit':0,'balance':0}]}},'statements':{}}
+        for bank,items in (('bank-a',[initial]),('bank-b',[])):
+            self.snapshot['statements'][sync.statement_file(bank)]={
+                'account_id':bank,'fetched_at':timestamp('2026-11-08'),'from':timestamp('2026-11-01'),
+                'refresh_from':timestamp('2026-11-01'),'to':timestamp('2026-11-08'),'items':items}
+        self.ledger=AuthorizationLedger([asset('1','UAH','100.00'),asset('2','UAH','0'),asset('3','UAH','500.00')])
+        self.apply()
+
+    def items(self,bank):
+        return self.snapshot['statements'][sync.statement_file(bank)]['items']
+
+    def balances(self,a,b):
+        accounts=self.snapshot['client_info']['data']['accounts']
+        accounts[0]['balance'],accounts[1]['balance']=a,b
+
+    def plan(self):
+        return sync.plan_sync(self.config,self.snapshot,self.ledger.accounts,self.ledger.groups,
+                              sync.read_json(self.state/'baseline.json') if (self.state/'baseline.json').exists() else None)
+
+    def apply(self):
+        return sync.apply_plan(self.ledger,self.plan(),self.state,self.config)
+
+    def balance(self,account):
+        return next(a['attributes']['current_balance'] for a in self.ledger.accounts if a['id']==account)
+
+    def test_pending_own_transfer_waits_for_settlement(self):
+        out=record('out',-1000,'2026-11-07T10:00:00',balance=9000,hold=True,description='На свою картку')
+        incoming=record('in',1000,'2026-11-07T10:00:05',balance=1000,description='З чорної картки')
+        self.config['approved_transfers']={sync.external_key('bank-a','out'):'2',sync.external_key('bank-b','in'):'1'}
+        self.items('bank-a').append(out);self.items('bank-b').append(incoming);self.balances(9000,1000)
+        planned=self.plan()
+        self.assertEqual(planned['targets'],{'1':'100.00','2':'0.00'})
+        self.assertEqual(len(planned['awaiting_settlement']),1)
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':1})
+        out['hold']=False
+        self.assertEqual(self.apply(),{'create':1,'update':0,'reuse':1})
+        self.assertEqual(self.ledger.groups[-1]['attributes']['transactions'][0]['type'],'transfer')
+        self.assertEqual((self.balance('1'),self.balance('2')),('90.00','10.00'))
+
+    def test_transfer_already_posted_by_another_connector_covers_a_pending_leg(self):
+        self.ledger.request('POST','/transactions',{'transactions':[{
+            'type':'transfer','date':'2026-11-07T10:00:00+02:00','currency_id':'4','amount':'10.00',
+            'source_id':'3','destination_id':'1','description':'Own card','external_id':'other-connector:1'}]})
+        self.items('bank-a').append(record('in',1000,'2026-11-07T10:00:00',balance=11000,hold=True,
+                                           counterIban='UA000000000000000000000000003'))
+        self.balances(11000,0)
+        planned=self.plan()
+        self.assertEqual(planned['awaiting_settlement'][0]['existing_id'],self.ledger.groups[-1]['id'])
+        self.assertEqual(self.apply(),{'create':0,'update':0,'reuse':1})
+        self.assertEqual((self.balance('1'),self.balance('3')),('110.00','490.00'))
 
 
 if __name__=='__main__':unittest.main()
