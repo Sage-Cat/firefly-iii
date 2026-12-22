@@ -133,10 +133,20 @@ def collect(bank, config, state_dir=STATE, pending_since=None):
         merged = {item["id"]: item for item in (old or {}).get("items", [])
                   if item["time"] < beginning}
         merged.update(refreshed)
+
+        def gone(identifier):
+            return identifier not in refreshed or refreshed[identifier]["amount"] == 0
+        # Later historical rows keep a released hold in their balances; keep that evidence.
+        released = [r for r in (old or {}).get("released_holds", []) if gone(r["id"])]
+        released += [{"id": i["id"], "amount": i["amount"], "time": i["time"], "seen_at": old["to"],
+                      "detected_at": started} for i in (old or {}).get("items", [])
+                     if i.get("hold") and i["time"] >= beginning and gone(i["id"])]
+        latest = max((i["time"] for i in merged.values()), default=started)
         envelope = {"account_id": account_id,
                     "from": min(start_timestamp(config), old["from"]) if old else start_timestamp(config),
                     "to": started, "refresh_from": beginning, "fetched_at": int(time.time()),
-                    "items": list(merged.values())}
+                    "items": list(merged.values()),
+                    "released_holds": [r for r in released if r["detected_at"] >= latest]}
         # Commit the coherent snapshot only after every account has been fetched.
         envelopes[path.name] = envelope
     snapshot = {"request_started_at": requested, "as_of": started,
@@ -195,7 +205,8 @@ def extend_snapshot(bank, config, snapshot, state_dir=STATE):
 
 def check_bank_closing(config, snapshot, targets, releases=()):
     for binding in config["bindings"]:
-        items = snapshot["statements"][statement_file(binding["bank_id"])]["items"]
+        envelope = snapshot["statements"][statement_file(binding["bank_id"])]
+        items = envelope["items"]
         closing = items if config.get("pending_authorizations") else [i for i in items if not i.get("hold")]
         if not closing:
             continue
@@ -208,8 +219,21 @@ def check_bank_closing(config, snapshot, targets, releases=()):
                         if str(r["journal"]["source_id"]) == binding["firefly_id"]
                         and r["journal"]["external_id"] not in present
                         and datetime.fromisoformat(r["journal"]["date"]).timestamp() < newest), ZERO)
+        # Unmanaged holds released after the newest row: certain if it predates
+        # their last sighting, possible until the fetch that found them gone.
+        managed = {r["journal"]["external_id"] for r in releases}
+        certain = possible = ZERO
+        for r in envelope.get("released_holds", []):
+            key = external_key(binding["bank_id"], r["id"])
+            if key in present or key in managed or not r["time"] < newest <= r["detected_at"]:
+                continue
+            if newest <= r["seen_at"]:
+                certain -= minor(r["amount"])
+            else:
+                possible -= minor(r["amount"])
         target = targets[binding["firefly_id"]]
-        if target not in balances and (not released or target not in {v + released for v in balances}):
+        explained = {v + released + certain + extra for v in balances for extra in (ZERO, possible)}
+        if target not in balances and target not in explained:
             raise Deferred("Statement closing balance differs from account snapshot; fetch again")
 
 
