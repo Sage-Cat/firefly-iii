@@ -587,13 +587,21 @@ def plan_sync(config, snapshot, account_rows, groups, baseline=None, references=
         existing = find_existing(entry, groups, references, used_groups)
         if existing and existing["id"] in used_groups:
             raise Deferred("Two bank events would reuse the same Firefly transaction")
+        legs = {}
         for leg in entry["legs"]:
-            ledger_targets[leg["account_id"]] -= money(leg["amount"])
+            legs[leg["account_id"]] = legs.get(leg["account_id"], ZERO) + money(leg["amount"])
+        for account, value in legs.items():
+            ledger_targets[account] -= value
         if existing:
+            from monobank_authorizations import authorization
+            journal = existing["attributes"]["transactions"][0]
+            posted = {k: v for k, v in effects(journal, assets).items() if k in ledger_targets}
+            # Only an exact posting of these bank legs may stand in for them.
+            if authorization(journal) or any(legs.get(k) != v for k, v in posted.items()):
+                raise Deferred("A bank hold contradicts its existing Firefly transaction; review it first")
             used_groups.add(existing["id"])
-            for account, value in effects(existing["attributes"]["transactions"][0], assets).items():
-                if account in ledger_targets:
-                    ledger_targets[account] += value
+            for account, value in posted.items():
+                ledger_targets[account] += value
         awaiting.append({"key": entry["key"], "aliases": entry["aliases"], "legs": entry["legs"],
                          "existing_id": existing["id"] if existing else None})
     first = baseline is None
